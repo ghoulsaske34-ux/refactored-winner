@@ -1295,6 +1295,74 @@ def reindex_lots(cfg: Dict):
     save_config(cfg)
     logger.info("Лоты были переиндексированы после удаления.")
 
+
+def _next_lot_key(lot_map: Dict) -> str:
+    """
+    Возвращает уникальный ключ вида ``lot_<N>`` для нового лота.
+
+    Берёт максимальный существующий числовой суффикс среди ключей
+    ``lot_<N>`` и прибавляет 1. Это защищает от коллизий, когда в
+    ``lot_mapping`` есть пропуски в нумерации (например, после импорта
+    JSON или если предыдущие удаления по какой-то причине не вызвали
+    ``reindex_lots``). Старая логика ``f"lot_{len(lot_map) + 1}"``
+    приводила к молчаливой перезаписи уже существующего лота с тем же
+    индексом.
+    """
+    max_n = 0
+    for k in lot_map.keys():
+        if not isinstance(k, str) or not k.startswith("lot_"):
+            continue
+        tail = k.split("_", 1)[1]
+        if tail.isdigit():
+            n = int(tail)
+            if n > max_n:
+                max_n = n
+    candidate_n = max_n + 1
+    candidate = f"lot_{candidate_n}"
+    # Дополнительная подстраховка на случай нестандартных ключей.
+    while candidate in lot_map:
+        candidate_n += 1
+        candidate = f"lot_{candidate_n}"
+    return candidate
+
+
+# Запоминание текущей страницы каталога лотов на пользователя/чат.
+# Простой in-memory словарь: chat_id -> номер страницы. Сохраняется до
+# перезапуска плагина — этого достаточно, т.к. пользователь хочет
+# вернуться на ту же страницу после действия с лотом, а не между
+# перезапусками FPC.
+_lot_page_by_chat: Dict[int, int] = {}
+
+
+def _lots_total_pages(lot_count: int, per_page: int = 10) -> int:
+    return max(1, (lot_count + per_page - 1) // per_page)
+
+
+def _get_lot_page(chat_id: int) -> int:
+    """Возвращает сохранённую страницу для чата (0, если ничего нет)."""
+    return _lot_page_by_chat.get(chat_id, 0)
+
+
+def _save_lot_page(chat_id: int, page: int) -> int:
+    """
+    Сохраняет страницу для чата с обрезкой по текущему числу лотов и
+    возвращает фактически сохранённое значение.
+    """
+    if page is None or page < 0:
+        page = 0
+    try:
+        cfg = load_config()
+        lot_count = len(cfg.get("lot_mapping", {}))
+    except Exception:
+        lot_count = 0
+    total_pages = _lots_total_pages(lot_count)
+    if page >= total_pages:
+        page = total_pages - 1
+    if page < 0:
+        page = 0
+    _lot_page_by_chat[chat_id] = page
+    return page
+
 def load_orders_data() -> List[Dict]:
     """
     v10: фасад над SQLite. Возвращает список заказов в том же формате, что
@@ -2697,6 +2765,15 @@ def generate_lots_keyboard(page: int = 0) -> InlineKeyboardMarkup:
     items = list(lot_map.items())
 
     per_page = 10
+    # Защитная обрезка номера страницы по текущему числу лотов —
+    # чтобы при удалении/изменениях не показывать пустую страницу.
+    total_pages = _lots_total_pages(len(items), per_page)
+    if page is None or page < 0:
+        page = 0
+    if page >= total_pages:
+        page = total_pages - 1
+    if page < 0:
+        page = 0
     start_ = page * per_page
     end_ = start_ + per_page
     chunk = items[start_:end_]
@@ -2756,7 +2833,10 @@ def delete_one_lot(call: types.CallbackQuery, lot_key: str):
         del lot_map[lot_key]
         cfg["lot_mapping"] = lot_map
         reindex_lots(cfg)
-        bot.edit_message_text(f"✅ Лот {lot_key} удалён и лоты переиндексированы.", call.message.chat.id, call.message.message_id, reply_markup=generate_lots_keyboard(0))
+        # После удаления возвращаемся на ту же страницу каталога
+        # (с обрезкой, если последняя страница исчезла).
+        page = _save_lot_page(call.message.chat.id, _get_lot_page(call.message.chat.id))
+        bot.edit_message_text(f"✅ Лот {lot_key} удалён и лоты переиндексированы.", call.message.chat.id, call.message.message_id, reply_markup=generate_lots_keyboard(page))
     else:
         bot.edit_message_text(f"❌ Лот {lot_key} не найден.", call.message.chat.id, call.message.message_id)
 
@@ -2891,7 +2971,7 @@ def process_new_lot_id_step(message: types.Message):
                 bot.send_message(message.chat.id, f"⚠ Лот {lot_id} уже добавлен как {existing_key} ({lot_info.get('name','?')}).")
                 return
 
-        new_lot_key = f"lot_{len(lot_map) + 1}"
+        new_lot_key = _next_lot_key(lot_map)
         lot_map[new_lot_key] = {
             "lot_id": lot_id,
             "name": name,
@@ -3348,7 +3428,8 @@ def init_commands(c_: Cardinal):
 
     @bot.callback_query_handler(func=lambda call: call.data == "show_lots_list")
     def show_lots_list(call: types.CallbackQuery):
-        bot.edit_message_text("Выберите лот:", call.message.chat.id, call.message.message_id, reply_markup=generate_lots_keyboard(0))
+        page = _save_lot_page(call.message.chat.id, _get_lot_page(call.message.chat.id))
+        bot.edit_message_text("Выберите лот:", call.message.chat.id, call.message.message_id, reply_markup=generate_lots_keyboard(page))
 
     @bot.callback_query_handler(func=lambda call: call.data == "search_lot")
     def search_lot_prompt(call: types.CallbackQuery):
@@ -3407,6 +3488,7 @@ def init_commands(c_: Cardinal):
             page_ = int(call.data.split("_")[-1])
         except ValueError:
             page_ = 0
+        page_ = _save_lot_page(call.message.chat.id, page_)
         bot.edit_message_text("Выберите лот:", call.message.chat.id, call.message.message_id, reply_markup=generate_lots_keyboard(page_))
 
     @bot.callback_query_handler(func=lambda call: call.data == "show_orders")
@@ -3631,7 +3713,8 @@ def init_commands(c_: Cardinal):
 
     @bot.callback_query_handler(func=lambda call: call.data == "return_to_lots")
     def return_to_lots(call: types.CallbackQuery):
-        bot.edit_message_text("Выберите лот:", call.message.chat.id, call.message.message_id, reply_markup=generate_lots_keyboard(0))
+        page = _save_lot_page(call.message.chat.id, _get_lot_page(call.message.chat.id))
+        bot.edit_message_text("Выберите лот:", call.message.chat.id, call.message.message_id, reply_markup=generate_lots_keyboard(page))
 
     @bot.callback_query_handler(func=lambda call: call.data.startswith("change_name_"))
     def change_name(call: types.CallbackQuery):
